@@ -1,6 +1,6 @@
 import {runScheduledMonitor, dryRunStatus} from "./monitor.js";
 import {verifyWebhookRequest,handleTelegramUpdate,registerButtonUI,getButtonUIStatus} from "./telegram_ui.js";
-import {shouldRunResearch,runZoneResearch,getResearchStatus} from "./inventory_research.js";
+import {shouldRunResearch,runZoneResearch,getResearchStatus,RESEARCH_STATE_KEY} from "./inventory_research.js";
 // Cloudflare-only Ticket Plus official sale-state reader; no login or purchases.
 const EVENT = "af2bd66d8fe65d78963cbb5bdc85771c";
 const BASE = "https://apis.ticketplus.com.tw/config/api/v1/getS3?path=event/" + EVENT + "/";
@@ -67,8 +67,89 @@ export default {
     if (path === "/") return new Response("Ready. /check tests event.json; /sessions-check tests sessions.json.", {
       headers: {"content-type":"text/plain; charset=utf-8", "cache-control":"no-store"}
     });
-    if (request.method !== "GET" || (path !== "/check" && path !== "/sessions-check" && path !== "/sessions-summary" && path !== "/event-fields" && path !== "/status-probe" && path !== "/all-status" && path !== "/monitor-preview" && path !== "/stock-schema" && path !== "/inventory-sample" && path !== "/inventory-all-summary" && path !== "/bot-ui-status" && path !== "/research-status" && path !== "/research-evidence" && path !== "/active-session-diagnostic" && path !== "/active-zone-diagnostic")) {
+    if (request.method !== "GET" || (path !== "/check" && path !== "/sessions-check" && path !== "/sessions-summary" && path !== "/event-fields" && path !== "/status-probe" && path !== "/all-status" && path !== "/monitor-preview" && path !== "/stock-schema" && path !== "/inventory-sample" && path !== "/inventory-all-summary" && path !== "/bot-ui-status" && path !== "/research-status" && path !== "/research-evidence" && path !== "/active-session-diagnostic" && path !== "/active-zone-diagnostic" && path !== "/source-health")) {
       return new Response("Not found", {status:404});
+    }
+    if (path === "/source-health") {
+      // Diagnose the public API shape without changing any existing state or
+      // sending messages. Prefer prior research IDs to avoid relying on static
+      // schema, which may now return error 999.
+      const now=new Date();
+      const taipeiDate=new Intl.DateTimeFormat("sv-SE",{
+        timeZone:"Asia/Taipei",year:"numeric",month:"2-digit",day:"2-digit"
+      }).format(now);
+      const result={
+        checkedAtTaipei:new Intl.DateTimeFormat("sv-SE",{
+          timeZone:"Asia/Taipei",dateStyle:"short",timeStyle:"medium"
+        }).format(now),
+        staticSources:[],cachedResearchSnapshot:false,dynamicFromSavedIds:[],
+        note:"Diagnostic only; no alerts, KV writes, purchases or queue interaction."
+      };
+      async function checkApi(url) {
+        try {
+          const res=await fetch(url,{method:"GET",redirect:"manual"});
+          const contentType=String(res.headers.get("content-type")||"");
+          const diag={httpStatus:res.status,contentType:contentType.slice(0,100)};
+          if(!res.ok || !contentType.includes("json")) {
+            return {...diag,observation:"NON_JSON_OR_HTTP_ERROR"};
+          }
+          const body=await res.json();
+          const keys=body && typeof body==="object"?Object.keys(body):[];
+          const reported=body?.result && typeof body.result==="object"
+            ?Object.keys(body.result):[];
+          return {...diag,apiErrorCode:body?.errCode==null?null:String(body.errCode).slice(0,24),
+            rootKeys:keys.slice(0,10),resultKeys:reported.slice(0,10),
+            hasProducts:Array.isArray(body?.products),
+            hasTicketAreas:Array.isArray(body?.ticketAreas),
+            productsCount:Array.isArray(body?.products)?body.products.length:null,
+            areasCount:Array.isArray(body?.ticketAreas)?body.ticketAreas.length:null,
+            hasResultProduct:Array.isArray(body?.result?.product),
+            hasResultTicketArea:Array.isArray(body?.result?.ticketArea),
+            sample:body};
+        } catch(e){return {observation:"FETCH_OR_PARSE_ERROR",errorType:e?.name||"Error"};}
+      }
+      for(const name of ["products.json","ticketAreas.json"]) {
+        const diagnostic=await checkApi(BASE+name);
+        // Never expose the raw response, which may include arbitrary data.
+        const {sample,...safe}=diagnostic;
+        result.staticSources.push({file:name,...safe});
+      }
+      try {
+        const saved=env?.TICKET_STATE
+          ?await env.TICKET_STATE.get(RESEARCH_STATE_KEY,{type:"json"}):null;
+        const snapshot=saved?.snapshot;
+        result.cachedResearchSnapshot=Boolean(snapshot && typeof snapshot==="object"
+          && snapshot.products && snapshot.areas);
+        result.savedResearchCheckAt=saved?.lastCheckedAt||null;
+        if(result.cachedResearchSnapshot) {
+          const upcoming=Object.entries(SESSION_IDS)
+            .filter(([short])=>"2026-"+short.replace("/","-")>=taipeiDate);
+          for(const [short,hash] of upcoming) {
+            const entry={date:"2026-"+short.replace("/","-")};
+            for(const [key,records,queryKey,responseKey] of [
+              ["product",snapshot.products,"productId","product"],
+              ["ticketArea",snapshot.areas,"ticketAreaId","ticketArea"]
+            ]) {
+              const found=Object.entries(records).find(([id,data])=>
+                data?.[0]===hash && typeof id==="string" && id.length<=40);
+              if(!found){entry[key]={observation:"NO_CACHED_ID"};continue;}
+              const [id]=found;
+              const diagnostic=await checkApi("https://apis.ticketplus.com.tw/config/api/v1/get?"+
+                new URLSearchParams({[queryKey]:id}));
+              const matching=Array.isArray(diagnostic.sample?.result?.[responseKey])
+                ?diagnostic.sample.result[responseKey].find(x=>x?.id===id):null;
+              const {sample,...safe}=diagnostic;
+              entry[key]={...safe,matched:Boolean(matching),
+                status:typeof matching?.status==="string"?matching.status:null,
+                count:typeof matching?.count==="number"?matching.count:null};
+            }
+            result.dynamicFromSavedIds.push(entry);
+          }
+        }
+      } catch(e) {
+        result.researchCacheError=e?.name||"Error";
+      }
+      return reply(result);
     }
     if (path === "/active-zone-diagnostic") {
       // Verify whether independent public product/area APIs are still working
