@@ -100,6 +100,6 @@ test("manual check onsale wording does not promise available stock",()=>{
   assert.match(content,/ticketplus.com.tw\/order/);
 });
 test("unknown status is not labeled confirmed sale",()=>{
-  assert.match(displayStatus("unknown"),/未確認/);
+  assert.match(displayStatus("unknown"),/資料未取得/);
   assert.match(displayStatus("soldout"),/售完/);
 });
