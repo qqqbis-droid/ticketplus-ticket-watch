@@ -56,6 +56,10 @@ export function displayStatus(status) {
     case "onsale": return "🟢 開放販售訊號（請進站確認）";
     case "pending": return "⏳ 等待開賣（pending）";
     case "unavailable": return "⚪ 暫不可購（unavailable）";
+    case "over": return "⚪ 已結束（over）";
+    case "ended": return "⚪ 演出日期已過（略過）";
+    case "lock": return "⚪ 暫停購買（lock）";
+    case "unknown": return "⚠️ 官方資料未取得（不代表售完）";
     default: return "❔ 狀態未確認";
   }
 }
@@ -71,7 +75,9 @@ export function formatManualStatus(current, timestamp) {
     "","🔗 開放販售訊號場次（點入確認）：",
     ...active.map(s=>"https://ticketplus.com.tw/order/af2bd66d8fe65d78963cbb5bdc85771c/"+s.hex)
   ]:[];
+  const partial=SESSIONS.some(s=>current[s.id]==="unknown");
   return [...header,...lines,...links,"",
+    ...(partial?["⚠️ 部分場次查詢失敗，未知不代表售完。其他場次仍可參考。",""]:[]),
     "⚠️ 這是官方場次狀態，並非即時票區庫存。",
     "目前尚無法精準區分「暫無票券」與「銷售一空」。",
     "需要時可再次點下方按鈕重新查詢。"].join("\n");
