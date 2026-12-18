@@ -67,8 +67,44 @@ export default {
     if (path === "/") return new Response("Ready. /check tests event.json; /sessions-check tests sessions.json.", {
       headers: {"content-type":"text/plain; charset=utf-8", "cache-control":"no-store"}
     });
-    if (request.method !== "GET" || (path !== "/check" && path !== "/sessions-check" && path !== "/sessions-summary" && path !== "/event-fields" && path !== "/status-probe" && path !== "/all-status" && path !== "/monitor-preview" && path !== "/stock-schema" && path !== "/inventory-sample" && path !== "/inventory-all-summary" && path !== "/bot-ui-status" && path !== "/research-status" && path !== "/research-evidence")) {
+    if (request.method !== "GET" || (path !== "/check" && path !== "/sessions-check" && path !== "/sessions-summary" && path !== "/event-fields" && path !== "/status-probe" && path !== "/all-status" && path !== "/monitor-preview" && path !== "/stock-schema" && path !== "/inventory-sample" && path !== "/inventory-all-summary" && path !== "/bot-ui-status" && path !== "/research-status" && path !== "/research-evidence" && path !== "/active-session-diagnostic")) {
       return new Response("Not found", {status:404});
+    }
+    if (path === "/active-session-diagnostic") {
+      // Read-only investigation of Ticket Plus application error 999.
+      // Each upcoming event session is queried independently; no KV writes,
+      // no Telegram messages, no retries, no authentication or queueing.
+      const now=new Date();
+      const taipeiToday=new Intl.DateTimeFormat("sv-SE",{
+        timeZone:"Asia/Taipei",year:"numeric",month:"2-digit",day:"2-digit"
+      }).format(now);
+      const remaining=[
+        ["2026-12-18","s000002291"],
+        ["2026-12-19","s000002292"],
+        ["2026-12-20","s000002293"]
+      ].filter(([date])=>date>=taipeiToday);
+      const checks=[];
+      for(const [date,id] of remaining) {
+        try {
+          const url="https://apis.ticketplus.com.tw/config/api/v1/get?"+
+            new URLSearchParams({eventId:"e000001534",sessionId:id});
+          const r=await fetch(url,{method:"GET",redirect:"manual"});
+          const body=r.ok ? await r.json() : null;
+          const rows=Array.isArray(body?.result?.session)?body.result.session:[];
+          const match=rows.find(x=>x?.id===id);
+          checks.push({
+            date,httpStatus:r.status,apiErrorCode:body?.errCode==null?null:String(body.errCode).slice(0,24),
+            sessionMatched:Boolean(match),status:typeof match?.status==="string"?match.status:null
+          });
+        } catch (e) {
+          checks.push({date,observation:"REQUEST_ERROR",errorType:e?.name||"Error"});
+        }
+      }
+      return reply({checkedAtTaipei:new Intl.DateTimeFormat("sv-SE",{
+          timeZone:"Asia/Taipei",dateStyle:"short",timeStyle:"medium"
+        }).format(now),
+        activeSessionsChecked:remaining.length,checks,
+        note:"Read-only individual API probes. No Telegram messages, purchases, or stored state changes."});
     }
     if (path === "/research-status" || path === "/research-evidence") {
       try {return reply(await getResearchStatus(env,path === "/research-evidence"));}
