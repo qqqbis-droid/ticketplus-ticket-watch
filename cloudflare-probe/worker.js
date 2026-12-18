@@ -67,8 +67,66 @@ export default {
     if (path === "/") return new Response("Ready. /check tests event.json; /sessions-check tests sessions.json.", {
       headers: {"content-type":"text/plain; charset=utf-8", "cache-control":"no-store"}
     });
-    if (request.method !== "GET" || (path !== "/check" && path !== "/sessions-check" && path !== "/sessions-summary" && path !== "/event-fields" && path !== "/status-probe" && path !== "/all-status" && path !== "/monitor-preview" && path !== "/stock-schema" && path !== "/inventory-sample" && path !== "/inventory-all-summary" && path !== "/bot-ui-status" && path !== "/research-status" && path !== "/research-evidence" && path !== "/active-session-diagnostic")) {
+    if (request.method !== "GET" || (path !== "/check" && path !== "/sessions-check" && path !== "/sessions-summary" && path !== "/event-fields" && path !== "/status-probe" && path !== "/all-status" && path !== "/monitor-preview" && path !== "/stock-schema" && path !== "/inventory-sample" && path !== "/inventory-all-summary" && path !== "/bot-ui-status" && path !== "/research-status" && path !== "/research-evidence" && path !== "/active-session-diagnostic" && path !== "/active-zone-diagnostic")) {
       return new Response("Not found", {status:404});
+    }
+    if (path === "/active-zone-diagnostic") {
+      // Verify whether independent public product/area APIs are still working
+      // for remaining sessions after the event/session API began returning 999.
+      // One sample per upcoming show, two static GETs and at most six dynamic
+      // GETs. No purchase, no Telegram, no credentials, no KV mutations.
+      const date=new Intl.DateTimeFormat("sv-SE",{
+        timeZone:"Asia/Taipei",year:"numeric",month:"2-digit",day:"2-digit"
+      }).format(new Date());
+      const sessions=Object.entries(SESSION_IDS).filter(([short])=>
+        "2026-"+short.replace("/","-")>=date);
+      const report={
+        checkedAtTaipei:new Intl.DateTimeFormat("sv-SE",{
+          timeZone:"Asia/Taipei",dateStyle:"short",timeStyle:"medium"
+        }).format(new Date()),
+        sampleMethod:"One visible product and one visible ticket area per remaining date.",
+        sessionResults:[]
+      };
+      const shortError=e=>e?.name==="SyntaxError"?"INVALID_JSON":e?.message==="UPSTREAM_NON_200"?"UPSTREAM_NON_200":"REQUEST_FAILED";
+      async function fetchJson(url) {
+        const r=await fetch(url,{method:"GET",redirect:"manual"});
+        if(!r.ok) throw Error("UPSTREAM_NON_200");
+        return await r.json();
+      }
+      try {
+        const [productSchema,areaSchema]=await Promise.all([
+          fetchJson(BASE+"products.json"),fetchJson(BASE+"ticketAreas.json")
+        ]);
+        const products=Array.isArray(productSchema?.products)?productSchema.products:null;
+        const areas=Array.isArray(areaSchema?.ticketAreas)?areaSchema.ticketAreas:null;
+        if(!products||!areas) return reply({...report,observation:"STATIC_SCHEMA_NOT_AVAILABLE"});
+        for(const [short,hex] of sessions) {
+          const product=products.find(p=>p?.sessionId===hex && p.hidden!==true && typeof p.productId==="string");
+          const area=areas.find(a=>a?.sessionId===hex && a.hidden!==true && typeof a.ticketAreaId==="string");
+          const item={date:"2026-"+short.replace("/","-"),
+            staticProductFound:Boolean(product),staticAreaFound:Boolean(area)};
+          for(const [kind,id,param] of [["product",product?.productId,"productId"],["ticketArea",area?.ticketAreaId,"ticketAreaId"]]) {
+            if(!id) {item[kind]={available:false};continue;}
+            try {
+              const body=await fetchJson("https://apis.ticketplus.com.tw/config/api/v1/get?"+
+                new URLSearchParams({[param]:id}));
+              const records=body?.result?.[kind];
+              const record=Array.isArray(records)?records.find(x=>x?.id===id):null;
+              item[kind]={apiErrorCode:body?.errCode==null?null:String(body.errCode).slice(0,20),
+                matched:Boolean(record),status:typeof record?.status==="string"?record.status:null,
+                count:typeof record?.count==="number"?record.count:null,
+                limit:typeof record?.[kind==="product"?"productLimit":"ticketAreaLimit"]==="boolean"
+                  ?record[kind==="product"?"productLimit":"ticketAreaLimit"]:null};
+            }catch(e){item[kind]={observation:shortError(e)};}
+          }
+          report.sessionResults.push(item);
+        }
+        return reply({...report,observation:"COMPLETED",
+          note:"Sampling does not prove full ticket inventory or UI labels; counts of 0 are not a buyable ticket."});
+      } catch(e) {
+        return reply({...report,observation:"UPSTREAM_SOURCE_UNAVAILABLE",
+          errorType:shortError(e),note:"No stored state changed."});
+      }
     }
     if (path === "/active-session-diagnostic") {
       // Read-only investigation of Ticket Plus application error 999.
