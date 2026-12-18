@@ -14,48 +14,109 @@ export const SESSIONS = Object.freeze([
   {date:"2026-12-19", time:"18:30", day:"\u516d", id:"s000002292", hex:"d042e17d71c0dc8bb3e43f08ecbc50b6"},
   {date:"2026-12-20", time:"18:30", day:"\u65e5", id:"s000002293", hex:"5f56e43c4c02a92b92a701ad89f88784"}
 ]);
-const VALID = new Set(["soldout","onsale","pending","unavailable"]);
-const URL="https://apis.ticketplus.com.tw/config/api/v1/get?"
-  + new URLSearchParams({eventId:INTERNAL_EVENT, sessionId:SESSIONS.map(x=>x.id).join(",")});
+// Official values observed/used by Ticket Plus; "unknown" and "ended"
+// below are OUR own fail-closed labels, never claims about actual stock.
+const OFFICIAL = new Set(["soldout","onsale","pending","unavailable","over","lock"]);
+const VALID = new Set([...OFFICIAL,"unknown","ended"]);
+const API_BASE="https://apis.ticketplus.com.tw/config/api/v1/get?";
 export const STORE_KEY = "ticketplus:state:v1";
 
-export async function readOfficialStatus(fetchFn=fetch) {
-  // Match the exact request options used by the independently successful /all-status probe.
-  const resp=await fetchFn(URL,{method:"GET",redirect:"manual"});
+function todayInTaipei(now) {
+  return new Intl.DateTimeFormat("sv-SE",{
+    timeZone:"Asia/Taipei",year:"numeric",month:"2-digit",day:"2-digit"
+  }).format(now);
+}
+
+function buildRequest(ids, includeEvent=true) {
+  return API_BASE + new URLSearchParams({
+    ...(includeEvent?{eventId:INTERNAL_EVENT}:{}),
+    sessionId:ids.join(",")
+  });
+}
+
+async function readSessionBatch(ids,fetchFn,includeEvent=true) {
+  const resp=await fetchFn(buildRequest(ids,includeEvent),{
+    method:"GET",redirect:"manual"
+  });
   if(!resp.ok || !String(resp.headers.get("content-type")||"").includes("application/json")) {
     throw new Error("Official API inaccessible or invalid response: "+resp.status);
   }
   const json=await resp.json();
-  if(!["0","00"].includes(String(json?.errCode)) || !Array.isArray(json?.result?.session)) {
-    // The official endpoint sometimes returns an application-level error under
-    // HTTP 200. Expose only its numeric/string code and response shape, never
-    // any session body, private data, cookies, credentials or full errMsg.
+  const list=json?.result?.session;
+  if(!["0","00"].includes(String(json?.errCode)) || !Array.isArray(list)) {
     const error=new Error("Official API returned application error");
     error.safeDiagnostic={
-      upstreamErrorCode:json?.errCode==null ? null : String(json.errCode).slice(0,32),
-      hasSessionArray:Array.isArray(json?.result?.session),
-      sessionCount:Array.isArray(json?.result?.session) ? json.result.session.length : null,
-      rootKeys:json && typeof json==="object" ? Object.keys(json).slice(0,12) : [],
-      resultKeys:json?.result && typeof json.result==="object" ? Object.keys(json.result).slice(0,12) : []
+      upstreamErrorCode:json?.errCode==null?null:String(json.errCode).slice(0,32),
+      hasSessionArray:Array.isArray(list),
+      sessionCount:Array.isArray(list)?list.length:null,
+      rootKeys:json && typeof json==="object" ? Object.keys(json).slice(0,12):[],
+      resultKeys:json?.result && typeof json.result==="object"
+        ?Object.keys(json.result).slice(0,12):[]
     };
     throw error;
   }
-  const rows=json.result.session;
-  if(rows.length!==SESSIONS.length) throw new Error("Incomplete official session list");
-  const map=new Map();
-  for(const row of rows) {
-    if(!row || typeof row.id!=="string" || map.has(row.id)) {
+  if(list.length!==ids.length) throw new Error("Incomplete official session list");
+  const found=new Map();
+  for(const row of list) {
+    if(!row || typeof row.id!=="string" || found.has(row.id)) {
       throw new Error("Missing or duplicate official session identifier");
     }
-    map.set(row.id,row.status);
+    found.set(row.id,row.status);
   }
-  const current={};
-  for(const session of SESSIONS) {
-    const status=map.get(session.id);
-    if(!VALID.has(status)) throw new Error("Unexpected or missing official status");
-    current[session.id]=status;
+  const out={};
+  for(const id of ids) {
+    const status=found.get(id);
+    if(!OFFICIAL.has(status)) throw new Error("Unexpected or missing official status");
+    out[id]=status;
   }
-  return current;
+  return out;
+}
+
+/**
+ * Prioritize the still-upcoming sessions after Ticket Plus starts returning
+ * errCode "999" for a batch spanning completed show dates. Batch 999 is NOT
+ * interpreted as "sold out".
+ *
+ * First try the original six-session request. On 999 only, try remaining
+ * dates as a batch and, if needed, individually. Partial valid results keep
+ * unknown dates explicitly unknown; they MUST NOT generate sale notifications.
+ * Never attempt a login or to bypass an upstream access restriction.
+ */
+export async function readOfficialStatus(fetchFn=fetch,now=new Date()) {
+  try {
+    return await readSessionBatch(SESSIONS.map(s=>s.id),fetchFn);
+  } catch (firstError) {
+    if(firstError?.safeDiagnostic?.upstreamErrorCode!=="999") throw firstError;
+    const today=todayInTaipei(now);
+    const future=SESSIONS.filter(s=>s.date>=today);
+    if(!future.length) {
+      return Object.fromEntries(SESSIONS.map(s=>[s.id,"ended"]));
+    }
+    const out=Object.fromEntries(SESSIONS.map(s=>[
+      s.id,s.date<today?"ended":"unknown"
+    ]));
+    try {
+      Object.assign(out,await readSessionBatch(future.map(s=>s.id),fetchFn));
+      return out;
+    } catch(e) {
+      console.warn("Official active-session batch unavailable; checking separately",
+        e?.safeDiagnostic?.upstreamErrorCode||e?.message||"error");
+    }
+    let matched=0;
+    for(const session of future) {
+      try {
+        const result=await readSessionBatch([session.id],fetchFn);
+        out[session.id]=result[session.id];
+        matched++;
+      } catch(e) {
+        console.warn("Official individual session unavailable",session.id,
+          e?.safeDiagnostic?.upstreamErrorCode||e?.message||"error");
+      }
+    }
+    if(matched>0) return out;
+    // Do not pretend a failed API is an empty or sold-out inventory.
+    throw firstError;
+  }
 }
 
 export function decide(previous, current) {
@@ -67,6 +128,13 @@ export function decide(previous, current) {
     if(!VALID.has(status)) throw new Error("Invalid status in evaluation");
     const before=old[session.id] || {};
     const priorStatus=before.status || "unknown";
+    if(status==="unknown") {
+      // Missing/blocked API data is not evidence of a change or a sale.
+      // Keep the prior notification state so successful future reads do not
+      // cause duplicate notices after an API outage.
+      next[session.id]=before.status ? {...before} : {status:"unknown",notified:false};
+      continue;
+    }
     const wasNotified=before.status==="onsale" && before.notified===true;
     next[session.id]={
       status,
@@ -120,7 +188,7 @@ export async function runScheduledMonitor(env) {
     return {enabled:false};
   }
   const now=new Date();
-  const localDate=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Taipei",year:"numeric",month:"2-digit",day:"2-digit"}).format(now);
+  const localDate=todayInTaipei(now);
   if(localDate>"2026-12-20") return {enabled:false,ended:true};
   let current;
   try {current=await readOfficialStatus();}
